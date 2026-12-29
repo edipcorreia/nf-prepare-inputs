@@ -1,0 +1,8 @@
+.nextflow/
+.nextflow.log*
+data/
+work/
+inputs/
+suplementary/
+*.html
+trace.txt
