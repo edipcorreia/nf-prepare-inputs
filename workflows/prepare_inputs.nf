@@ -1,10 +1,10 @@
 #!/usr/bin/env nextflow
 
 /*
- * Input validation -> conversion (.maf / .bam) -> VCF filtering -> 1000 Genomes merge
+ * Input validation -> conversion (.maf to .vcf / .bam to .fastq) -> VCF filtering -> 1000 Genomes merge
  *
- * Samplesheet: header "sample_id,file", one file per line.
- * Each sample needs exactly one variant file (.vcf/.maf, optionally .gz) and one .bam.
+ * Samplesheet: header "sample_id,sequencing_reads_r1,sequencing_reads_r2,simple_nucleotide_variation"
+ * Each sample needs exactly one variant file (.vcf/.maf, optionally .gz) and two .bam or .fastq[.gz] files.
  * Relative paths are resolved against the samplesheet's folder.
  */
 
@@ -16,9 +16,10 @@ include { PREPARE_PANEL } from '../modules/prepare_panel.nf'
 include { MERGE         } from '../modules/merge.nf'
 
 def fileType(String name) {
-    if( name ==~ /(?i).+\.vcf(\.gz)?/ )   return 'vcf'
-    if( name ==~ /(?i).+\.maf(\.gz)?/ )   return 'maf'
-    if( name ==~ /(?i).+\.bam/ )          return 'bam'
+    if( name ==~ /(?i).+\.vcf(\.gz)?/   )   return 'vcf'
+    if( name ==~ /(?i).+\.maf(\.gz)?/   )   return 'maf'
+    if( name ==~ /(?i).+\.bam/          )   return 'bam'
+    if( name ==~ /(?i).+\.fastq(\.gz)?/ )   return 'fastq'
     return null
 }
 
@@ -28,8 +29,8 @@ def validateSamplesheet(sheet) {
         error "Samplesheet not found: ${sheet}"
 
     def lines = sheet.readLines().collect { line -> line.replace('\uFEFF', '').trim() }
-    if( !lines || lines[0].split(',', -1).collect { col -> col.trim() } != ['sample_id', 'file'] )
-        error "Samplesheet ${sheet}: the first line must be exactly 'sample_id,file'"
+    if( !lines || lines[0].split(',', -1).collect { col -> col.trim() } != ['sample_id', 'sequencing_reads_r1', 'sequencing_reads_r2', 'simple_nucleotide_variation'] )
+        error "Samplesheet ${sheet}: the first line must be exactly 'sample_id,sequencing_reads_r1,sequencing_reads_r2,simple_nucleotide_variation'"
 
     def errors = []
     def rows   = []
@@ -38,30 +39,46 @@ def validateSamplesheet(sheet) {
         if( !line ) return
         def where = "line ${i + 2}"
         def cols  = line.split(',', -1).collect { col -> col.trim() }
-        if( cols.size() != 2 || !cols[0] || !cols[1] ) {
-            errors << "${where}: expected 'sample_id,file', got '${line}'"
+        if( cols.size() != 4 || !cols[0] || !cols[1] || !cols[2] || !cols[3] ) {
+            errors << "${where}: expected 'sample_id,sequencing_reads_r1,sequencing_reads_r2,simple_nucleotide_variation', got '${line}'"
             return
         }
         def id   = cols[0]
-        def name = cols[1]
-        def type = fileType(name)
+        def reads = cols[1,2]
+        def variant = cols[3]
+        def variant_type = fileType(variant)
+
+        // Check if the paired-end reads exist and are non-empty and file formats match
+        if( reads.any { read -> !read } ) {
+            errors << "${where}: both sequencing_reads_r1 and sequencing_reads_r2 must be specified"
+            return
+        }
+
+        if( reads.each { read -> fileType(read) != 'fastq' && fileType(read) != 'bam' } ) {
+            errors << "${where}: sequencing_reads_r1 and sequencing_reads_r2 must both be either .fastq[.gz] or .bam"
+            return
+        }
+
+        // Need to add the step that resolves relative paths
+        // ...
 
         // Downstream steps name files with simpleName, which cuts at the first dot
         if( !(id ==~ /[A-Za-z0-9_-]+/) )
             errors << "${where}: sample_id '${id}' may only contain letters, digits, '_' and '-'"
 
-        if( !type ) {
-            errors << "${where}: unsupported extension '${name}' (use .bam, .vcf[.gz] or .maf[.gz])"
+        if( !variant_type ) {
+            errors << "${where}: unsupported extension '${variant}' (use .vcf[.gz] or .maf[.gz])"
             return
         }
 
-        def path = name.startsWith('/') || name.contains('://') ? file(name) : sheet.parent.resolve(name)
+        // Need to resolve the path if it's relative, add startswith('.') or startswith('..') to allow relative paths that don't start with a slash
+        def path = variant.startsWith('/') || variant.contains('://') ? file(variant) : sheet.parent.resolve(variant)
         if( !path.exists() )
             errors << "${where}: file not found: ${path}"
         else if( path.size() == 0 )
             errors << "${where}: file is empty: ${path}"
 
-        rows << [id: id, type: type, path: path]
+        rows << [id: id, type: variant_type, path: path]
     }
 
     if( !rows && !errors )
@@ -93,9 +110,10 @@ workflow PREPARE_INPUTS {
         rows_ch = channel.fromList(validateSamplesheet(file(samplesheet)))
 
         by_type = rows_ch.branch { row ->
-            vcf: row.type == 'vcf'
-            maf: row.type == 'maf'
-            bam: row.type == 'bam'
+            vcf  : row.type == 'vcf'
+            maf  : row.type == 'maf'
+            bam  : row.type == 'bam'
+            fastq: row.type == 'fastq'
         }
 
         // .maf -> .vcf (GUNZIP also removes the "chr" prefix so it matches the reference)
