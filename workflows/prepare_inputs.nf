@@ -16,11 +16,17 @@ include { PREPARE_PANEL } from '../modules/prepare_panel.nf'
 include { MERGE         } from '../modules/merge.nf'
 
 def fileType(String name) {
-    if( name ==~ /(?i).+\.vcf(\.gz)?/   )   return 'vcf'
-    if( name ==~ /(?i).+\.maf(\.gz)?/   )   return 'maf'
-    if( name ==~ /(?i).+\.bam/          )   return 'bam'
-    if( name ==~ /(?i).+\.fastq(\.gz)?/ )   return 'fastq'
+    if( name ==~ /(?i).+\.vcf(\.gz)?/                                   )   return 'vcf'
+    if( name ==~ /(?i).+\.maf(\.gz)?/                                   )   return 'maf'
+    if( name ==~ /(?i).+\.bam/                                          )   return 'bam'
+    if( name ==~ /(?i).+\.fastq(\.gz)?/ || name ==~ /(?i).+\.fq(\.gz)?/ )   return 'fastq'
     return null
+}
+
+// Absolute paths and URLs are used as they are. Everything else, including ./ and ../, is resolved relative to the samplesheet's folder.
+def resolvePath(sheet, String name) {
+    if( name.startsWith('/') || name.contains('://') ) return file(name)
+    return sheet.parent.resolve(name).normalize()
 }
 
 // Checks the whole samplesheet and reports every problem at once, before any task starts
@@ -28,70 +34,60 @@ def validateSamplesheet(sheet) {
     if( !sheet.exists() )
         error "Samplesheet not found: ${sheet}"
 
+    def header = ['sample_id', 'sequencing_reads_r1', 'sequencing_reads_r2', 'simple_nucleotide_variation']
     def lines = sheet.readLines().collect { line -> line.replace('\uFEFF', '').trim() }
-    if( !lines || lines[0].split(',', -1).collect { col -> col.trim() } != ['sample_id', 'sequencing_reads_r1', 'sequencing_reads_r2', 'simple_nucleotide_variation'] )
-        error "Samplesheet ${sheet}: the first line must be exactly 'sample_id,sequencing_reads_r1,sequencing_reads_r2,simple_nucleotide_variation'"
+    if( !lines || lines[0].split(',', -1).collect { col -> col.trim() } != header )
+        error "Samplesheet ${sheet}: the first line must be exactly '${header.join(',')}'"
 
     def errors = []
     def rows   = []
+    def seen   = []
 
     lines.drop(1).eachWithIndex { line, i ->
         if( !line ) return
         def where = "line ${i + 2}"
         def cols  = line.split(',', -1).collect { col -> col.trim() }
-        if( cols.size() != 4 || !cols[0] || !cols[1] || !cols[2] || !cols[3] ) {
-            errors << "${where}: expected 'sample_id,sequencing_reads_r1,sequencing_reads_r2,simple_nucleotide_variation', got '${line}'"
+        if( cols.size() != 4 || cols.any { col -> !col } ) {
+            errors << "${where}: expected '${header.join(',')}', got '${line}'"
             return
         }
-        def id   = cols[0]
-        def reads = cols[1,2]
-        def variant = cols[3]
-        def variant_type = fileType(variant)
-
-        // Check if the paired-end reads exist and are non-empty and file formats match
-        if( reads.any { read -> !read } ) {
-            errors << "${where}: both sequencing_reads_r1 and sequencing_reads_r2 must be specified"
-            return
-        }
-
-        if( reads.each { read -> fileType(read) != 'fastq' && fileType(read) != 'bam' } ) {
-            errors << "${where}: sequencing_reads_r1 and sequencing_reads_r2 must both be either .fastq[.gz] or .bam"
-            return
-        }
-
-        // Need to add the step that resolves relative paths
-        // ...
+        def (id, r1, r2, variant)   = cols
 
         // Downstream steps name files with simpleName, which cuts at the first dot
         if( !(id ==~ /[A-Za-z0-9_-]+/) )
             errors << "${where}: sample_id '${id}' may only contain letters, digits, '_' and '-'"
+        if( id in seen )
+            errors << "${where}: sample_id '${id}' appears more than once"
+        seen << id
 
-        if( !variant_type ) {
+        // Both reads must be .bam, or both .fastq[.gz] (.fastq with .fastq.gz is fine)
+        def r1_type = fileType(r1)
+        def r2_type = fileType(r2)
+        if ( !(r1_type in ['bam', 'fastq']) || !(r2_type in ['bam', 'fastq']) )
+            errors << "${where}: reads must be .bam or .fastq[.gz], got '${r1}' and '${r2}'"
+        else if( r1_type != r2_type )
+            errors << "${where}: cannot mix .bam and .fastq reads, got '${r1}' and '${r2}'"
+
+        def variant_type = fileType(variant)
+        if( !(variant_type in ['vcf', 'maf']) )
             errors << "${where}: unsupported extension '${variant}' (use .vcf[.gz] or .maf[.gz])"
-            return
+
+        def paths = [r1, r2, variant].collect { name -> resolvePath(sheet, name) }
+        paths.each { path ->
+            if( !path.exists() )
+                errors << "${where}: file not found: ${path}"
+            else if( path.size() == 0 )
+                errors << "${where}: file is empty: ${path}"
         }
-
-        // Need to resolve the path if it's relative, add startswith('.') or startswith('..') to allow relative paths that don't start with a slash
-        def path = variant.startsWith('/') || variant.contains('://') ? file(variant) : sheet.parent.resolve(variant)
-        if( !path.exists() )
-            errors << "${where}: file not found: ${path}"
-        else if( path.size() == 0 )
-            errors << "${where}: file is empty: ${path}"
-
-        rows << [id: id, type: variant_type, path: path]
+        if( paths[0] == paths[1] )
+            errors << "${where}: R1 and R2 are the same file: ${paths[0]}"
+        
+        rows << [id: id, reads_type: r1_type, r1: paths[0], r2: paths[1],
+                 variant_type: variant_type, variant: paths[2]]
     }
 
     if( !rows && !errors )
         errors << "the samplesheet has no samples"
-
-    rows.groupBy { row -> row.id }.each { id, group ->
-        def nVariants = group.count { row -> row.type != 'bam' }
-        def nBams     = group.count { row -> row.type == 'bam' }
-        if( nVariants != 1 )
-            errors << "sample '${id}': needs exactly one .vcf or .maf, found ${nVariants}"
-        if( nBams != 1 )
-            errors << "sample '${id}': needs exactly one .bam, found ${nBams}"
-    }
 
     if( errors )
         error "Invalid samplesheet ${sheet}:\n  - " + errors.join('\n  - ')
